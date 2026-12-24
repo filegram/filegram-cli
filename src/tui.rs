@@ -131,12 +131,14 @@ impl App {
     }
 
     fn enter_selected(&mut self) {
-        if let Some((false, Some(id))) = self.selected_target()
-            && self.tree.node(id).is_dir
-        {
-            let name = self.tree.node(id).name.to_string();
-            self.stack.push((id, name));
-            self.select_index(if self.stack.len() > 1 { 1 } else { 0 });
+        match self.selected_target() {
+            Some((true, None)) => self.go_up(),
+            Some((false, Some(id))) if self.tree.node(id).is_dir => {
+                let name = self.tree.node(id).name.to_string();
+                self.stack.push((id, name));
+                self.select_index(if self.stack.len() > 1 { 1 } else { 0 });
+            }
+            _ => {}
         }
     }
 
@@ -615,13 +617,22 @@ mod tests {
     }
 
     #[test]
-    fn parent_row_selection_does_not_enter_dirs() {
+    fn enter_on_parent_row_goes_up() {
         let mut app = make_app();
+        app.select_index(0);
         app.enter_selected();
+        assert_eq!(app.stack.len(), 2, "entered directory a");
         app.select_index(0);
         assert!(matches!(app.selected_target(), Some((true, None))));
         app.enter_selected();
-        assert_eq!(app.stack.len(), 2);
+        assert_eq!(app.stack.len(), 1, "enter on ../ row must go up to root");
+        assert_eq!(
+            app.tree
+                .node(app.visible_children()[app.selected])
+                .name
+                .as_ref(),
+            "a"
+        );
     }
 
     #[test]
