@@ -262,36 +262,10 @@ pub fn run_tui(
 
         if event::poll(Duration::from_millis(60))?
             && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+            && handle_key(&mut app, key, &mut needs_rescan)
         {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-                KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-                KeyCode::PageUp => app.move_selection(-10),
-                KeyCode::PageDown => app.move_selection(10),
-                KeyCode::Home | KeyCode::Char('g') => app.select_index(0),
-                KeyCode::End | KeyCode::Char('G') => {
-                    app.select_index(app.row_count().saturating_sub(1))
-                }
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.enter_selected(),
-                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('u') => app.go_up(),
-                KeyCode::Char('s') => app.sort = app.sort.next(),
-                KeyCode::Char('.') => app.show_hidden = !app.show_hidden,
-                KeyCode::Char('r') => needs_rescan = Some(app.current_node().path.to_path_buf()),
-                KeyCode::Char('o') => {
-                    let node = app.current_node();
-                    let target = app
-                        .selected_target()
-                        .and_then(|(_, id)| id.map(|id| app.tree.node(id)))
-                        .unwrap_or(node);
-                    let _ = reveal_in_file_manager(&target.path, target.is_dir);
-                }
-                _ => {}
-            }
+            break;
         }
     }
 
@@ -299,6 +273,38 @@ pub fn run_tui(
         scan.cancel.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+fn handle_key(
+    app: &mut App,
+    key: crossterm::event::KeyEvent,
+    needs_rescan: &mut Option<PathBuf>,
+) -> bool {
+    match key.code {
+        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+        KeyCode::PageUp => app.move_selection(-10),
+        KeyCode::PageDown => app.move_selection(10),
+        KeyCode::Home | KeyCode::Char('g') => app.select_index(0),
+        KeyCode::End | KeyCode::Char('G') => app.select_index(app.row_count().saturating_sub(1)),
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.enter_selected(),
+        KeyCode::Left | KeyCode::Backspace | KeyCode::Char('u') => app.go_up(),
+        KeyCode::Char('s') => app.sort = app.sort.next(),
+        KeyCode::Char('.') => app.show_hidden = !app.show_hidden,
+        KeyCode::Char('r') => *needs_rescan = Some(app.current_node().path.to_path_buf()),
+        KeyCode::Char('o') => {
+            let node = app.current_node();
+            let target = app
+                .selected_target()
+                .and_then(|(_, id)| id.map(|id| app.tree.node(id)))
+                .unwrap_or(node);
+            let _ = reveal_in_file_manager(&target.path, target.is_dir);
+        }
+        _ => {}
+    }
+    false
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
@@ -695,5 +701,252 @@ mod tests {
             "nested parent has ../ row at index 0, so inner must be selected at index 1"
         );
         assert_eq!(app.visible_children()[app.selected - 1], NodeId(2));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::fs_tree::ScanNode;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use std::path::Path;
+
+    fn app_with_nested_and_hidden() -> App {
+        let tree = FsTree::from_arena(&[
+            ScanNode {
+                name: "root".into(),
+                path: Path::new("/r").into(),
+                size: 0,
+                is_dir: true,
+                parent: 0,
+            },
+            ScanNode {
+                name: "alpha".into(),
+                path: Path::new("/r/alpha").into(),
+                size: 0,
+                is_dir: true,
+                parent: 0,
+            },
+            ScanNode {
+                name: "inner".into(),
+                path: Path::new("/r/alpha/inner").into(),
+                size: 0,
+                is_dir: true,
+                parent: 1,
+            },
+            ScanNode {
+                name: "deep.txt".into(),
+                path: Path::new("/r/alpha/inner/deep.txt").into(),
+                size: 1000,
+                is_dir: false,
+                parent: 2,
+            },
+            ScanNode {
+                name: "a.txt".into(),
+                path: Path::new("/r/alpha/a.txt").into(),
+                size: 10,
+                is_dir: false,
+                parent: 1,
+            },
+            ScanNode {
+                name: "beta".into(),
+                path: Path::new("/r/beta").into(),
+                size: 0,
+                is_dir: true,
+                parent: 0,
+            },
+            ScanNode {
+                name: "b.txt".into(),
+                path: Path::new("/r/beta/b.txt").into(),
+                size: 20,
+                is_dir: false,
+                parent: 5,
+            },
+            ScanNode {
+                name: ".secret".into(),
+                path: Path::new("/r/.secret").into(),
+                size: 50,
+                is_dir: false,
+                parent: 0,
+            },
+            ScanNode {
+                name: "z.txt".into(),
+                path: Path::new("/r/z.txt").into(),
+                size: 5,
+                is_dir: false,
+                parent: 0,
+            },
+        ]);
+        let mut app = App {
+            tree: Arc::new(tree),
+            stack: vec![(NodeId(0), "root".into())],
+            selected: 0,
+            sort: SortMode::Size,
+            show_hidden: true,
+            scanning: false,
+            files_seen: 0,
+            active_dirs: 0,
+            progress_path: PathBuf::new(),
+            started: Instant::now(),
+            finished_ms: Some(0),
+            volume_usage: None,
+            volume_checked: Instant::now(),
+            list_state: ListState::default(),
+        };
+        app.select_index(0);
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> bool {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::empty()), &mut None)
+    }
+
+    fn selected_name(app: &App) -> String {
+        match app.selected_target() {
+            Some((true, None)) => "../".into(),
+            Some((false, Some(id))) => app.tree.node(id).name.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn quit_keys_return_true_and_others_do_not() {
+        for code in [KeyCode::Char('q'), KeyCode::Esc] {
+            assert!(press(&mut app_with_nested_and_hidden(), code));
+        }
+        let mut app = app_with_nested_and_hidden();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut None
+        ));
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
+            &mut None
+        ));
+        assert!(!press(&mut app, KeyCode::Char('j')));
+    }
+
+    #[test]
+    fn enter_on_dotdot_row_goes_back_up_via_handle_key() {
+        let mut app = app_with_nested_and_hidden();
+        // Largest entry at root is alpha.
+        assert_eq!(selected_name(&app), "alpha");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.current_node().name.as_ref(), "alpha");
+        press(&mut app, KeyCode::Char('g')); // move cursor onto ../ row
+        assert_eq!(selected_name(&app), "../");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.current_id(),
+            NodeId(0),
+            "Enter on ../ must return to root"
+        );
+        assert_eq!(
+            selected_name(&app),
+            "alpha",
+            "cursor stays on exited folder"
+        );
+    }
+
+    #[test]
+    fn backspace_left_and_u_go_up_and_enter_on_file_is_noop() {
+        for code in [KeyCode::Backspace, KeyCode::Left, KeyCode::Char('u')] {
+            let mut app = app_with_nested_and_hidden();
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Down); // skip first item if needed; land on inner or a.txt
+            press(&mut app, code);
+            assert_eq!(app.current_id(), NodeId(0), "{code:?} must go up");
+        }
+        // Enter on a file must not push stack.
+        let mut app = app_with_nested_and_hidden();
+        press(&mut app, KeyCode::End); // last item in size sort (z.txt, 5 bytes)
+        let before = app.current_id();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.current_id(), before);
+        assert_eq!(app.stack.len(), 1);
+    }
+
+    #[test]
+    fn navigation_clamps_to_bounds_and_supports_home_end_pages() {
+        let mut app = app_with_nested_and_hidden();
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.selected, 0, "Up at top stays at 0");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected, app.row_count() - 1);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.selected,
+            app.row_count() - 1,
+            "Down at bottom stays at last"
+        );
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.selected, app.row_count() - 1);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn sort_key_cycles_size_name_files_and_dot_toggles_hidden() {
+        let mut app = app_with_nested_and_hidden();
+        assert_eq!(app.sort, SortMode::Size);
+        assert!(
+            app.visible_children()
+                .iter()
+                .any(|&id| app.tree.node(id).name.as_ref() == ".secret")
+        );
+
+        press(&mut app, KeyCode::Char('.'));
+        assert!(!app.show_hidden);
+        assert!(
+            app.visible_children()
+                .iter()
+                .all(|&id| app.tree.node(id).name.as_ref() != ".secret")
+        );
+        press(&mut app, KeyCode::Char('.'));
+        assert!(app.show_hidden);
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortMode::Name);
+        let names: Vec<&str> = app
+            .visible_children()
+            .iter()
+            .map(|&id| app.tree.node(id).name.as_ref())
+            .collect();
+        assert_eq!(names, vec![".secret", "alpha", "beta", "z.txt"]);
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortMode::Files);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortMode::Size);
+    }
+
+    #[test]
+    fn r_key_sets_rescan_to_current_directory() {
+        let mut app = app_with_nested_and_hidden();
+        press(&mut app, KeyCode::Char('r'));
+        let mut pending = None;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::empty()),
+            &mut pending,
+        );
+        assert_eq!(pending, Some(PathBuf::from("/r")));
+
+        press(&mut app, KeyCode::Enter); // enter alpha
+        let mut pending_sub = None;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::empty()),
+            &mut pending_sub,
+        );
+        assert_eq!(pending_sub, Some(PathBuf::from("/r/alpha")));
     }
 }

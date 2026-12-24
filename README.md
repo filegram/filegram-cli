@@ -83,6 +83,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+- Unit tests cover tree aggregation, parallel scanner, formatting, JSON/table reports and the TUI `handle_key` handler.
+- `tests/cli.rs` runs the compiled binary end-to-end against temporary directory fixtures (table, tree, JSON, sorting, hidden filtering, error exit codes, `disks`).
+- `tests/tui_pty.rs` runs the real TUI inside a pseudo-terminal (`portable-pty` + `vt100`) and sends actual key sequences (`Enter` on `../`, `Backspace`/`Left`/`u`, `.`, `s`, `Esc`, `q`) to verify navigation and clean exit.
+
 ## License
 
 MIT — same license as Filegram; see `LICENSE`.
