@@ -14,11 +14,12 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph};
 
+use crate::bricks::{BrickCell, BricksWidget, brick_rects};
 use crate::disk::{DiskUsage, usage};
 use crate::format::{human_size, shorten_path};
 use crate::fs_tree::{FsTree, NodeId};
@@ -58,10 +59,18 @@ impl Drop for ActiveScan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    List,
+    Bricks,
+}
+
 struct App {
     tree: Arc<FsTree>,
     stack: Vec<(NodeId, String)>,
     selected: usize,
+    view_mode: ViewMode,
+    map_inner_area: Rect,
     sort: SortMode,
     show_hidden: bool,
     scanning: bool,
@@ -92,34 +101,36 @@ impl App {
     }
 
     fn row_count(&self) -> usize {
-        let has_parent = self.stack.len() > 1;
+        let has_parent = self.view_mode == ViewMode::List && self.stack.len() > 1;
         has_parent as usize + self.visible_children().len()
     }
 
     fn move_selection(&mut self, delta: isize) {
         let count = self.row_count();
         if count == 0 {
-            self.selected = 0;
-            self.list_state.select(None);
+            self.select_index(0);
             return;
         }
         let next = (self.selected as isize + delta).clamp(0, count as isize - 1) as usize;
-        self.selected = next;
-        self.list_state.select(Some(next));
+        self.select_index(next);
     }
 
     fn select_index(&mut self, index: usize) {
         self.selected = index;
-        self.list_state.select(if self.row_count() == 0 {
-            None
+        if self.view_mode == ViewMode::List && self.row_count() > 0 {
+            self.list_state.select(Some(index));
         } else {
-            Some(index)
-        });
+            self.list_state.select(None);
+        }
     }
 
     /// Resolves selection to (is_parent_row, Option<child NodeId>).
+    /// Bricks mode has no parent row; its `selected` is a child index.
     fn selected_target(&self) -> Option<(bool, Option<NodeId>)> {
         let kids = self.visible_children();
+        if self.view_mode == ViewMode::Bricks {
+            return kids.get(self.selected).map(|&id| (false, Some(id)));
+        }
         if self.stack.len() > 1 {
             if self.selected == 0 {
                 return Some((true, None));
@@ -136,7 +147,12 @@ impl App {
             Some((false, Some(id))) if self.tree.node(id).is_dir => {
                 let name = self.tree.node(id).name.to_string();
                 self.stack.push((id, name));
-                self.select_index(if self.stack.len() > 1 { 1 } else { 0 });
+                let next = if self.view_mode == ViewMode::List {
+                    1
+                } else {
+                    0
+                };
+                self.select_index(next);
             }
             _ => {}
         }
@@ -147,9 +163,88 @@ impl App {
             let (left_id, _) = self.stack.pop().unwrap();
             let kids = self.visible_children();
             if let Some(pos) = kids.iter().position(|&id| id == left_id) {
-                let index = if self.stack.len() > 1 { pos + 1 } else { pos };
+                let index = if self.view_mode == ViewMode::List && self.stack.len() > 1 {
+                    pos + 1
+                } else {
+                    pos
+                };
                 self.select_index(index);
             }
+        }
+    }
+
+    fn toggle_view(&mut self) {
+        let selected_child = self
+            .selected_target()
+            .and_then(|(is_parent, id)| if is_parent { None } else { id });
+        self.view_mode = match self.view_mode {
+            ViewMode::List => ViewMode::Bricks,
+            ViewMode::Bricks => ViewMode::List,
+        };
+        let kids = self.visible_children();
+        match self.view_mode {
+            ViewMode::Bricks => {
+                let pos = selected_child
+                    .and_then(|id| kids.iter().position(|&k| k == id))
+                    .unwrap_or(0);
+                self.select_index(pos);
+            }
+            ViewMode::List => {
+                let offset = if self.stack.len() > 1 { 1 } else { 0 };
+                let row = match selected_child {
+                    Some(id) => kids
+                        .iter()
+                        .position(|&k| k == id)
+                        .map(|p| p + offset)
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                self.select_index(row);
+            }
+        }
+    }
+
+    fn move_spatial(&mut self, dx: i32, dy: i32) {
+        let kids = self.visible_children();
+        if kids.is_empty() {
+            self.select_index(0);
+            return;
+        }
+        let rects = brick_rects(&self.tree, &kids, self.map_inner_area);
+        let Some(cur) = rects
+            .get(self.selected)
+            .copied()
+            .filter(|r| r.width > 0 && r.height > 0)
+            .or_else(|| rects.iter().copied().find(|r| r.width > 0 && r.height > 0))
+        else {
+            return;
+        };
+        let cx = cur.x as f32 + cur.width as f32 / 2.0;
+        let cy = cur.y as f32 + cur.height as f32 / 2.0;
+        let mut best: Option<(usize, f32)> = None;
+        for (i, r) in rects.iter().enumerate() {
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            let nx = r.x as f32 + r.width as f32 / 2.0;
+            let ny = r.y as f32 + r.height as f32 / 2.0;
+            let vx = nx - cx;
+            let vy = ny - cy;
+            let score = if dx != 0 && vx * dx as f32 > 0.01 {
+                Some(vx.abs() + 1.5 * vy.abs())
+            } else if dy != 0 && vy * dy as f32 > 0.01 {
+                Some(vy.abs() + 1.5 * vx.abs())
+            } else {
+                None
+            };
+            if let Some(score) = score
+                && best.map(|(_, b)| score < b).unwrap_or(true)
+            {
+                best = Some((i, score));
+            }
+        }
+        if let Some((i, _)) = best {
+            self.select_index(i);
         }
     }
 }
@@ -176,6 +271,8 @@ pub fn run_tui(
         tree: initial_tree,
         stack: vec![(NodeId(0), root_label)],
         selected: 0,
+        view_mode: ViewMode::List,
+        map_inner_area: Rect::new(0, 0, 100, 24),
         sort: initial_sort,
         show_hidden,
         scanning: true,
@@ -248,15 +345,7 @@ pub fn run_tui(
         }
 
         let max_idx = app.row_count().saturating_sub(1);
-        if app.selected > max_idx {
-            app.select_index(max_idx);
-        } else {
-            app.list_state.select(if app.row_count() == 0 {
-                None
-            } else {
-                Some(app.selected)
-            });
-        }
+        app.select_index(app.selected.min(max_idx));
 
         guard.terminal.draw(|f| draw(f, &mut app))?;
 
@@ -280,9 +369,40 @@ fn handle_key(
     key: crossterm::event::KeyEvent,
     needs_rescan: &mut Option<PathBuf>,
 ) -> bool {
+    if app.view_mode == ViewMode::Bricks {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_spatial(0, -1);
+                return false;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_spatial(0, 1);
+                return false;
+            }
+            KeyCode::Left => {
+                app.move_spatial(-1, 0);
+                return false;
+            }
+            KeyCode::Right => {
+                app.move_spatial(1, 0);
+                return false;
+            }
+            KeyCode::Enter | KeyCode::Char('l') => {
+                app.enter_selected();
+                return false;
+            }
+            KeyCode::Backspace | KeyCode::Char('u') => {
+                app.go_up();
+                return false;
+            }
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+        KeyCode::Tab => app.toggle_view(),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
         KeyCode::PageUp => app.move_selection(-10),
@@ -384,78 +504,142 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         f.render_widget(gauge, header_lines[1]);
     }
 
-    // Directory entries list.
-    let root_size = app.current_node().size.max(1);
-    let width = chunks[1].width as usize;
-    let bar_w = 20usize;
-    let fixed_w = bar_w + 10 + 10 + 8 + 6;
-    let name_budget = width.saturating_sub(fixed_w + 6).max(12);
+    let hidden_label = if app.show_hidden { "shown" } else { "hidden" };
+    let tip = match app.view_mode {
+        ViewMode::List => "Tip: directories aggregate file sizes; symlinks are skipped.".to_string(),
+        ViewMode::Bricks => {
+            "Amber = folders, teal = files. Brick area scales with sqrt(size) like Filegram desktop."
+                .to_string()
+        }
+    };
+    let footer_keys = match app.view_mode {
+        ViewMode::List => {
+            "Tab view · ↑/↓ move · Enter open · ←/⌫ up · s sort · . hidden · r rescan · q quit"
+        }
+        ViewMode::Bricks => {
+            "Tab view · arrows move · Enter open · ⌫/u up · s sort · . hidden · r rescan · q quit"
+        }
+    };
 
-    let mut items: Vec<ListItem> = Vec::new();
-    if app.stack.len() > 1 {
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(
-                "../",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  (parent directory)", Style::default().fg(Color::DarkGray)),
-        ])));
+    match app.view_mode {
+        ViewMode::List => {
+            // Directory entries list.
+            let root_size = app.current_node().size.max(1);
+            let width = chunks[1].width as usize;
+            let bar_w = 20usize;
+            let fixed_w = bar_w + 10 + 10 + 8 + 6;
+            let name_budget = width.saturating_sub(fixed_w + 6).max(12);
+
+            let mut items: Vec<ListItem> = Vec::new();
+            if app.stack.len() > 1 {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled(
+                        "../",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  (parent directory)", Style::default().fg(Color::DarkGray)),
+                ])));
+            }
+
+            for &id in &app.visible_children() {
+                let node = app.tree.node(id);
+                let frac = node.size as f64 / root_size as f64;
+                let name = display_name(node);
+                let name = shorten_path(&name, name_budget);
+                let pct = format!("{:>5.1}%", frac * 100.0);
+                let size = format!("{:>10}", human_size(node.size));
+                let name_style = if node.is_dir {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let row = Line::from(vec![
+                    Span::styled(format!("{name:<name_budget$}"), name_style),
+                    Span::raw("  "),
+                    Span::styled(size, Style::default().fg(Color::White)),
+                    Span::raw("  "),
+                    Span::styled(pct, Style::default().fg(Color::Gray)),
+                    Span::raw(" "),
+                    Span::styled(bar_string(frac, bar_w), Style::default().fg(Color::Blue)),
+                ]);
+                items.push(ListItem::new(row));
+            }
+
+            let sort_info = format!(
+                " size={} files={}  ",
+                app.current_node().size,
+                app.current_node().files
+            );
+            let list_block = Block::default().borders(Borders::ALL).title(format!(
+                " Contents (list) — sort: {} · hidden: {} ",
+                app.sort.label(),
+                hidden_label
+            ));
+            let footer_of_block = Line::from(Span::styled(
+                sort_info,
+                Style::default().fg(Color::DarkGray),
+            ));
+
+            let list = List::new(items)
+                .block(list_block.title_bottom(footer_of_block))
+                .highlight_style(
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▶ ");
+            f.render_stateful_widget(list, chunks[1], &mut app.list_state);
+        }
+        ViewMode::Bricks => {
+            let kids = app.visible_children();
+            let sel_info = app
+                .selected_target()
+                .and_then(|(_, id)| id)
+                .map(|id| {
+                    let n = app.tree.node(id);
+                    let pct = n.size as f64 * 100.0 / app.current_node().size.max(1) as f64;
+                    format!(" {} — {} ({pct:.1}%) ", n.name, human_size(n.size))
+                })
+                .unwrap_or_else(|| " (empty) ".to_string());
+            let map_block = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(
+                    " Bricks — sort: {} · hidden: {} · Tab: list ",
+                    app.sort.label(),
+                    hidden_label
+                ))
+                .title_bottom(Line::from(Span::styled(
+                    sel_info,
+                    Style::default().fg(Color::White),
+                )));
+            let inner = map_block.inner(chunks[1]);
+            f.render_widget(map_block, chunks[1]);
+            app.map_inner_area = inner;
+
+            let rects = brick_rects(&app.tree, &kids, inner);
+            let cells: Vec<BrickCell> = kids
+                .iter()
+                .zip(rects)
+                .enumerate()
+                .map(|(i, (&id, rect))| {
+                    let node = app.tree.node(id);
+                    BrickCell {
+                        rect,
+                        name: display_name(node),
+                        size_label: human_size(node.size),
+                        is_dir: node.is_dir,
+                        selected: i == app.selected,
+                    }
+                })
+                .collect();
+            f.render_widget(BricksWidget { cells }, inner);
+        }
     }
 
-    for &id in &app.visible_children() {
-        let node = app.tree.node(id);
-        let frac = node.size as f64 / root_size as f64;
-        let name = display_name(node);
-        let name = shorten_path(&name, name_budget);
-        let pct = format!("{:>5.1}%", frac * 100.0);
-        let size = format!("{:>10}", human_size(node.size));
-        let name_style = if node.is_dir {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let row = Line::from(vec![
-            Span::styled(format!("{name:<name_budget$}"), name_style),
-            Span::raw("  "),
-            Span::styled(size, Style::default().fg(Color::White)),
-            Span::raw("  "),
-            Span::styled(pct, Style::default().fg(Color::Gray)),
-            Span::raw(" "),
-            Span::styled(bar_string(frac, bar_w), Style::default().fg(Color::Blue)),
-        ]);
-        items.push(ListItem::new(row));
-    }
-
-    let sort_info = format!(
-        " size={} files={}  ",
-        app.current_node().size,
-        app.current_node().files
-    );
-    let list_block = Block::default().borders(Borders::ALL).title(format!(
-        " Contents — sort: {} · hidden: {} ",
-        app.sort.label(),
-        if app.show_hidden { "shown" } else { "hidden" }
-    ));
-    let footer_of_block = Line::from(Span::styled(
-        sort_info,
-        Style::default().fg(Color::DarkGray),
-    ));
-
-    let list = List::new(items)
-        .block(list_block.title_bottom(footer_of_block))
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
-    f.render_stateful_widget(list, chunks[1], &mut app.list_state);
-
-    // Footer key hints + progress path while scanning.
     let footer_text = if app.scanning {
         let short = shorten_path(
             &app.progress_path.display().to_string(),
@@ -466,16 +650,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         ))
     } else {
-        Line::from(
-            "↑/↓ j/k move · Enter/→ open · ←/⌫ up · s sort · . hidden · r rescan · o reveal · q quit",
-        )
+        Line::from(footer_keys)
     };
     let footer = Paragraph::new(vec![
         footer_text,
-        Line::from(Span::styled(
-            "Tip: directories aggregate file sizes; symlinks are skipped.",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(Span::styled(tip, Style::default().fg(Color::DarkGray))),
     ])
     .block(Block::default().borders(Borders::ALL));
     f.render_widget(footer, chunks[2]);
@@ -567,6 +746,8 @@ mod tests {
             tree: Arc::new(tree),
             stack: vec![(NodeId(0), "root".into())],
             selected: 0,
+            view_mode: ViewMode::List,
+            map_inner_area: Rect::new(0, 0, 100, 24),
             sort: SortMode::Size,
             show_hidden: true,
             scanning: false,
@@ -677,6 +858,8 @@ mod tests {
             tree: Arc::new(fs_tree),
             stack: vec![(NodeId(0), "root".into()), (NodeId(1), "sub".into())],
             selected: 1,
+            view_mode: ViewMode::List,
+            map_inner_area: Rect::new(0, 0, 100, 24),
             sort: SortMode::Size,
             show_hidden: true,
             scanning: false,
@@ -781,6 +964,8 @@ mod key_tests {
             tree: Arc::new(tree),
             stack: vec![(NodeId(0), "root".into())],
             selected: 0,
+            view_mode: ViewMode::List,
+            map_inner_area: Rect::new(0, 0, 100, 24),
             sort: SortMode::Size,
             show_hidden: true,
             scanning: false,
@@ -948,5 +1133,161 @@ mod key_tests {
             &mut pending_sub,
         );
         assert_eq!(pending_sub, Some(PathBuf::from("/r/alpha")));
+    }
+}
+
+#[cfg(test)]
+mod brick_view_tests {
+    use super::*;
+    use crate::fs_tree::ScanNode;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use std::path::Path;
+
+    fn bricks_app() -> App {
+        let tree = FsTree::from_arena(&[
+            ScanNode {
+                name: "root".into(),
+                path: Path::new("/r").into(),
+                size: 0,
+                is_dir: true,
+                parent: 0,
+            },
+            ScanNode {
+                name: "alpha".into(),
+                path: Path::new("/r/alpha").into(),
+                size: 0,
+                is_dir: true,
+                parent: 0,
+            },
+            ScanNode {
+                name: "big.bin".into(),
+                path: Path::new("/r/alpha/big.bin").into(),
+                size: 20_000,
+                is_dir: false,
+                parent: 1,
+            },
+            ScanNode {
+                name: "beta".into(),
+                path: Path::new("/r/beta").into(),
+                size: 2_000,
+                is_dir: false,
+                parent: 0,
+            },
+            ScanNode {
+                name: "gamma".into(),
+                path: Path::new("/r/gamma").into(),
+                size: 500,
+                is_dir: false,
+                parent: 0,
+            },
+        ]);
+        let mut app = App {
+            tree: Arc::new(tree),
+            stack: vec![(NodeId(0), "root".into())],
+            selected: 0,
+            view_mode: ViewMode::List,
+            map_inner_area: Rect::new(0, 0, 120, 30),
+            sort: SortMode::Size,
+            show_hidden: true,
+            scanning: false,
+            files_seen: 0,
+            active_dirs: 0,
+            progress_path: PathBuf::new(),
+            started: Instant::now(),
+            finished_ms: Some(0),
+            volume_usage: None,
+            volume_checked: Instant::now(),
+            list_state: ListState::default(),
+        };
+        app.select_index(0);
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode) -> bool {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::empty()), &mut None)
+    }
+
+    #[test]
+    fn tab_toggles_view_and_keeps_selected_item() {
+        let mut app = bricks_app();
+        assert_eq!(app.view_mode, ViewMode::List);
+        assert!(!key(&mut app, KeyCode::Tab), "Tab must not quit");
+        assert_eq!(app.view_mode, ViewMode::Bricks);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.selected_target(), Some((false, Some(NodeId(1)))));
+
+        app.select_index(1); // beta child index 1 in Bricks mode (children: alpha, beta, gamma)
+        assert_eq!(app.selected_target(), Some((false, Some(NodeId(3)))));
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.view_mode, ViewMode::List);
+        assert_eq!(
+            app.selected_target(),
+            Some((false, Some(NodeId(3)))),
+            "beta must stay selected after switching back to list"
+        );
+        assert!(
+            app.list_state.selected().is_some(),
+            "list_state highlight restored in list mode"
+        );
+    }
+
+    #[test]
+    fn bricks_mode_has_no_parent_row_and_backspace_returns_to_root() {
+        let mut app = bricks_app();
+        key(&mut app, KeyCode::Tab); // -> Bricks
+        assert_eq!(app.view_mode, ViewMode::Bricks);
+        key(&mut app, KeyCode::Enter); // enter alpha (child 0)
+        assert_eq!(app.current_node().name.as_ref(), "alpha");
+        assert_eq!(app.selected, 0, "first child brick selected");
+        assert_eq!(
+            app.row_count(),
+            app.visible_children().len(),
+            "no ../ row in Bricks mode"
+        );
+
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.current_id(), NodeId(0));
+        assert_eq!(
+            app.selected, 0,
+            "alpha brick selected at index 0 in Bricks mode without ../ offset"
+        );
+        assert_eq!(app.selected_target(), Some((false, Some(NodeId(1)))));
+    }
+
+    #[test]
+    fn spatial_navigation_moves_between_bricks_in_direction() {
+        let mut app = bricks_app();
+        app.view_mode = ViewMode::Bricks;
+        app.select_index(0);
+        let kids = app.visible_children();
+        let rects = brick_rects(&app.tree, &kids, app.map_inner_area);
+        assert_eq!(rects.len(), 3);
+        // Find a pair with distinct horizontal centers and step from left to right.
+        let (left_i, right_i) = if rects[0].x < rects[1].x {
+            (0usize, 1usize)
+        } else {
+            (1usize, 0usize)
+        };
+        app.select_index(left_i);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.selected, right_i,
+            "Right arrow must move to the brick on the right"
+        );
+        key(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.selected, left_i,
+            "Left arrow must move back to the left brick"
+        );
+
+        // Left arrow in Bricks mode must not navigate up to parent directory.
+        app.stack.push((NodeId(1), "alpha".into()));
+        let stack_len = app.stack.len();
+        key(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.stack.len(),
+            stack_len,
+            "Left arrow is spatial in Bricks mode, not go-up"
+        );
     }
 }

@@ -1,8 +1,10 @@
+mod bricks;
 mod disk;
 mod format;
 mod fs_tree;
 mod report;
 mod scanner;
+mod treemap;
 mod tui;
 
 use std::io::{self, IsTerminal, Write};

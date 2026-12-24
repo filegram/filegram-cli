@@ -57,13 +57,21 @@ filegram-cli disks --json
 | `--exclude-hidden` | Skip dot-files and dot-directories during scan |
 | `--no-color` | Disable ANSI colors in text reports |
 
+### TUI view modes
+
+Press `Tab` to switch between two views (the selected item is preserved):
+
+1. **List** (default): rows with size, share bar and file counts, plus a `../` parent row.
+2. **Bricks**: interactive treemap matching Filegram desktop — same strip layout and sqrt weighting, amber folders and teal files with rounded borders and name/size captions. There is no `../` row in Bricks mode: use `Backspace`/`u` to go up and arrow keys to move spatially between bricks.
+
 ### TUI keys
 
 | Key | Action |
 |-----|--------|
-| `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move selection |
-| `Enter`, `→`, `l` | Open selected directory |
-| `←`, `Backspace`, `u` | Go to parent directory |
+| `Tab` | Switch view mode: list ↔ bricks |
+| `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move selection (arrow keys move spatially between bricks in Bricks mode) |
+| `Enter` (or `→`/`l` in List mode) | Open selected directory (or `../` in List mode) |
+| `←`, `Backspace`, `u` (List) / `Backspace`, `u` (Bricks) | Go to parent directory |
 | `s` | Cycle sort: size → name → files |
 | `.` | Toggle hidden dot-files in view |
 | `r` | Rescan current directory |

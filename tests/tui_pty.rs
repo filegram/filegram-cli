@@ -281,3 +281,44 @@ fn exclude_hidden_flag_affects_initial_tui_view() {
     tui.send(b"q");
     tui.wait_until_exits();
 }
+
+#[test]
+fn tab_switches_list_to_bricks_view_and_navigates() {
+    let dir = fixture_dir();
+    let mut tui = TuiSession::spawn(dir.path());
+
+    tui.wait_for("initial list view", |s| {
+        s.contains("Contents (list)") && s.contains("▶ alpha/")
+    });
+
+    tui.send(b"\t");
+    tui.wait_for("bricks treemap view", |s| {
+        s.contains("Bricks — sort: size")
+            && s.contains('╭')
+            && s.contains("alpha/")
+            && !s.contains("Contents (list)")
+    });
+
+    // Selected brick is alpha (largest dir); Enter opens it and renders inner file bricks.
+    tui.send(b"\r");
+    tui.wait_for("inside alpha/ bricks view", |s| {
+        s.contains("Bricks — sort: size")
+            && s.contains("big.bin")
+            && !s.contains("parent directory")
+    });
+
+    // Backspace returns to root in bricks mode.
+    tui.send(b"\x08");
+    tui.wait_for("back at root in bricks mode", |s| {
+        s.contains("Bricks — sort: size") && s.contains("beta/") && !s.contains("parent directory")
+    });
+
+    // Tab switches back to list mode.
+    tui.send(b"\t");
+    tui.wait_for("back to list view", |s| {
+        s.contains("Contents (list)") && s.contains("▶ alpha/")
+    });
+
+    tui.send(b"q");
+    tui.wait_until_exits();
+}
