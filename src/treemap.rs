@@ -25,7 +25,6 @@ pub fn normalize_weight(size_bytes: u64) -> f32 {
 }
 
 const TARGET_RATIO: f32 = 1.618;
-const MIN_ROW_HEIGHT: f32 = 20.0;
 
 fn aspect_score(width: f32, height: f32) -> f32 {
     let r = width / height;
@@ -39,8 +38,9 @@ fn worst_row_score(heaviest: f32, lightest: f32, sum: f32, area_width: f32, rati
 }
 
 /// Lays out `weights` inside `area`, rows stacked bottom-up and zigzagged.
+/// Rows thinner than `min_row_height` (in `area` units) are merged into the previous row.
 /// Returns rectangles in input order.
-pub fn layout(weights: &[f32], area: Rect) -> Vec<Rect> {
+pub fn layout(weights: &[f32], area: Rect, min_row_height: f32) -> Vec<Rect> {
     let total: f32 = weights.iter().sum();
     if weights.is_empty() || total <= 0.0 || area.width <= 0.0 || area.height <= 0.0 {
         return vec![Rect::new(area.x, area.y, 0.0, 0.0); weights.len()];
@@ -77,7 +77,7 @@ pub fn layout(weights: &[f32], area: Rect) -> Vec<Rect> {
         row_start = row_end;
     }
 
-    while rows.len() > 1 && rows.last().unwrap().1 * ratio / area.width < MIN_ROW_HEIGHT {
+    while rows.len() > 1 && rows.last().unwrap().1 * ratio / area.width < min_row_height {
         let (_, thin_sum) = rows.pop().unwrap();
         rows.last_mut().unwrap().1 += thin_sum;
     }
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn equal_items_in_square_form_two_rows_of_two() {
-        let rects = layout(&[1.0, 1.0, 1.0, 1.0], area_100x100());
+        let rects = layout(&[1.0, 1.0, 1.0, 1.0], area_100x100(), 20.0);
         for r in &rects {
             assert!((r.width - 50.0).abs() < EPS, "{r:?}");
             assert!((r.height - 50.0).abs() < EPS, "{r:?}");
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn worst_elongation_is_bounded() {
         let area = Rect::new(0.0, 0.0, 320.0, 200.0);
-        let rects = layout(&descending(15), area);
+        let rects = layout(&descending(15), area, 20.0);
         let worst = rects.iter().map(elongation).fold(0.0, f32::max);
         assert!(worst <= 6.0, "worst elongation {worst}");
     }
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn rects_do_not_overlap_and_stay_in_bounds() {
         let area = Rect::new(10.0, 20.0, 300.0, 200.0);
-        let rects = layout(&descending(25), area);
+        let rects = layout(&descending(25), area, 20.0);
         for (i, a) in rects.iter().enumerate() {
             assert!(a.x >= area.x - EPS && a.y >= area.y - EPS);
             assert!(a.x + a.width <= area.x + area.width + EPS);
@@ -170,8 +170,8 @@ mod tests {
 
     #[test]
     fn empty_and_single_input_edge_cases() {
-        assert!(layout(&[], area_100x100()).is_empty());
-        let r = layout(&[42.0], area_100x100());
+        assert!(layout(&[], area_100x100(), 20.0).is_empty());
+        let r = layout(&[42.0], area_100x100(), 20.0);
         assert_eq!(r, vec![Rect::new(0.0, 0.0, 100.0, 100.0)]);
     }
 }

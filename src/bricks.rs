@@ -16,6 +16,14 @@ const FOLDER_STROKE: Color = Color::Rgb(0x58, 0x2B, 0x04);
 const FILE_FILL: Color = Color::Rgb(0x4D, 0xB6, 0xAC);
 const FILE_STROKE: Color = Color::Rgb(0x00, 0x4D, 0x40);
 
+/// Minimum row height in terminal rows before thin rows are merged.
+/// Desktop uses 20 pixels; in terminal cells that would collapse all rows into one or two.
+pub const MIN_BRICK_ROW_HEIGHT_CELLS: f32 = 2.0;
+
+/// A character cell is roughly twice as tall as it is wide; scale Y so aspect targets
+/// correspond to visual proportions on screen rather than raw cell counts.
+pub const CELL_ASPECT: f32 = 2.0;
+
 pub fn brick_rects(tree: &FsTree, children: &[NodeId], area: CellRect) -> Vec<CellRect> {
     if area.width == 0 || area.height == 0 || children.is_empty() {
         return vec![CellRect::new(area.x, area.y, 0, 0); children.len()];
@@ -24,14 +32,16 @@ pub fn brick_rects(tree: &FsTree, children: &[NodeId], area: CellRect) -> Vec<Ce
         .iter()
         .map(|&id| normalize_weight(tree.node(id).size))
         .collect();
+    let virtual_area = crate::treemap::Rect::new(
+        area.x as f32,
+        area.y as f32 * CELL_ASPECT,
+        area.width as f32,
+        area.height as f32 * CELL_ASPECT,
+    );
     let floats = layout(
         &weights,
-        crate::treemap::Rect::new(
-            area.x as f32,
-            area.y as f32,
-            area.width as f32,
-            area.height as f32,
-        ),
+        virtual_area,
+        MIN_BRICK_ROW_HEIGHT_CELLS * CELL_ASPECT,
     );
 
     floats
@@ -40,9 +50,9 @@ pub fn brick_rects(tree: &FsTree, children: &[NodeId], area: CellRect) -> Vec<Ce
             let x0 = (r.x.round() as i32).clamp(area.x as i32, (area.x + area.width) as i32) as u16;
             let x1 = ((r.x + r.width).round() as i32).clamp(x0 as i32, (area.x + area.width) as i32)
                 as u16;
-            let y0 =
-                (r.y.round() as i32).clamp(area.y as i32, (area.y + area.height) as i32) as u16;
-            let y1 = ((r.y + r.height).round() as i32)
+            let y0 = ((r.y / CELL_ASPECT).round() as i32)
+                .clamp(area.y as i32, (area.y + area.height) as i32) as u16;
+            let y1 = (((r.y + r.height) / CELL_ASPECT).round() as i32)
                 .clamp(y0 as i32, (area.y + area.height) as i32) as u16;
             CellRect {
                 x: x0,
@@ -279,5 +289,37 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 4), "abc…");
         assert_eq!(truncate_chars("abc", 10), "abc");
         assert_eq!(truncate_chars("abcdef", 1), "…");
+    }
+
+    #[test]
+    fn terminal_row_threshold_creates_more_flatter_rows() {
+        let weights: Vec<f32> = (0..15)
+            .map(|i| normalize_weight((1_000_000u64 * (15 - i) * (15 - i)) / 4))
+            .collect();
+        let area = crate::treemap::Rect::new(0.0, 0.0, 100.0, 24.0 * CELL_ASPECT);
+        let bands = |min_h: f32| {
+            let mut ys: Vec<i32> = layout(&weights, area, min_h)
+                .iter()
+                .map(|r| (r.y / CELL_ASPECT).round() as i32)
+                .collect();
+            ys.sort();
+            ys.dedup();
+            ys.len()
+        };
+        let desktop_bands = bands(20.0);
+        let terminal_bands = bands(MIN_BRICK_ROW_HEIGHT_CELLS * CELL_ASPECT);
+        assert!(
+            terminal_bands > desktop_bands,
+            "terminal threshold should yield more rows: {terminal_bands} vs {desktop_bands}"
+        );
+        assert!(
+            terminal_bands >= 3,
+            "expected multiple brick rows on a 24-row map, got {terminal_bands}"
+        );
+
+        let tree = sample_tree();
+        let kids = vec![NodeId(1), NodeId(3)];
+        let rects = brick_rects(&tree, &kids, CellRect::new(0, 0, 100, 24));
+        assert!(rects.iter().all(|r| r.width > 0 && r.height > 0));
     }
 }
