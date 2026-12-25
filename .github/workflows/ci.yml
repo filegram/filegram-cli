@@ -22,19 +22,31 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-  build-cross:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+  build-windows:
+    name: Build (windows-latest)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
         run: cargo build --release --locked
+
+  # Pure-Rust terminal crate: macOS code compiles with `cargo check` on Linux,
+  # avoiding flaky 15-minute queue timeouts on GitHub-hosted macOS runners.
+  check-macos:
+    name: Check macOS targets (aarch64 & x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check macOS compilation (bin and tests)
+        run: |
+          cargo check --target aarch64-apple-darwin --locked --all-targets
+          cargo check --target x86_64-apple-darwin --locked --all-targets
 
   sync-check:
     name: Upstream sync check
