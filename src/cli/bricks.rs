@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 
 use crate::fs_tree::{FsTree, NodeId};
-use crate::treemap::{layout, normalize_weight};
+use crate::treemap::{layout_with_min_height, normalize_weight};
 
 // Dark palette colors from filegram-desktop (`src/diskmap.rs` DARK_PALETTE).
 const MAP_BG: Color = Color::Rgb(0x1C, 0x1C, 0x1C);
@@ -38,7 +38,7 @@ pub fn brick_rects(tree: &FsTree, children: &[NodeId], area: CellRect) -> Vec<Ce
         area.width as f32,
         area.height as f32 * CELL_ASPECT,
     );
-    let floats = layout(
+    let floats = layout_with_min_height(
         &weights,
         virtual_area,
         MIN_BRICK_ROW_HEIGHT_CELLS * CELL_ASPECT,
@@ -298,7 +298,7 @@ mod tests {
             .collect();
         let area = crate::treemap::Rect::new(0.0, 0.0, 100.0, 24.0 * CELL_ASPECT);
         let bands = |min_h: f32| {
-            let mut ys: Vec<i32> = layout(&weights, area, min_h)
+            let mut ys: Vec<i32> = layout_with_min_height(&weights, area, min_h)
                 .iter()
                 .map(|r| (r.y / CELL_ASPECT).round() as i32)
                 .collect();

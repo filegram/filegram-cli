@@ -1,4 +1,4 @@
-//! Strip treemap layout, ported from filegram-desktop (without iced).
+//! Strip treemap layout.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -10,12 +10,7 @@ pub struct Rect {
 
 impl Rect {
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
+        Self { x, y, width, height }
     }
 }
 
@@ -25,6 +20,9 @@ pub fn normalize_weight(size_bytes: u64) -> f32 {
 }
 
 const TARGET_RATIO: f32 = 1.618;
+
+/// Coupled to `MIN_FONT + 8` in `diskmap` (12 + 8 px): a thinner row can't fit a caption.
+const MIN_ROW_HEIGHT: f32 = 20.0;
 
 fn aspect_score(width: f32, height: f32) -> f32 {
     let r = width / height;
@@ -38,16 +36,23 @@ fn worst_row_score(heaviest: f32, lightest: f32, sum: f32, area_width: f32, rati
 }
 
 /// Lays out `weights` inside `area`, rows stacked bottom-up and zigzagged.
-/// Rows thinner than `min_row_height` (in `area` units) are merged into the previous row.
-/// Returns rectangles in input order.
-pub fn layout(weights: &[f32], area: Rect, min_row_height: f32) -> Vec<Rect> {
+/// Returns rectangles in input order. Row extremes are tracked explicitly,
+/// so a heavier trailing weight (the rest brick from `diskmap::level1`) is
+/// judged correctly even though input is not strictly descending.
+pub fn layout(weights: &[f32], area: Rect) -> Vec<Rect> {
+    layout_with_min_height(weights, area, MIN_ROW_HEIGHT)
+}
+
+pub fn layout_with_min_height(weights: &[f32], area: Rect, min_row_height: f32) -> Vec<Rect> {
     let total: f32 = weights.iter().sum();
     if weights.is_empty() || total <= 0.0 || area.width <= 0.0 || area.height <= 0.0 {
         return vec![Rect::new(area.x, area.y, 0.0, 0.0); weights.len()];
     }
 
+    // Pixels² per unit of normalized weight.
     let ratio = area.width * area.height / total;
 
+    // (index of first item, total row weight).
     let mut rows: Vec<(usize, f32)> = Vec::new();
     let mut row_start = 0;
     while row_start < weights.len() {
@@ -77,6 +82,7 @@ pub fn layout(weights: &[f32], area: Rect, min_row_height: f32) -> Vec<Rect> {
         row_start = row_end;
     }
 
+    // Merge an unreadably thin last row into the previous one.
     while rows.len() > 1 && rows.last().unwrap().1 * ratio / area.width < min_row_height {
         let (_, thin_sum) = rows.pop().unwrap();
         rows.last_mut().unwrap().1 += thin_sum;
@@ -97,6 +103,7 @@ pub fn layout(weights: &[f32], area: Rect, min_row_height: f32) -> Vec<Rect> {
             rects.push(Rect::new(x, top, width, bottom - top));
             x += width;
         }
+        // Mirror odd rows so sorted order stays spatially continuous across breaks.
         if i % 2 == 1 {
             for rect in &mut rects[rect_start..] {
                 rect.x = 2.0 * area.x + area.width - rect.x - rect.width;
@@ -128,9 +135,15 @@ mod tests {
         (r.width / r.height).max(r.height / r.width)
     }
 
+    fn dominant() -> Vec<f32> {
+        [900, 350, 200, 120, 80, 60, 40, 25, 15, 10, 8, 5, 3, 2, 1]
+            .map(|mb: u64| normalize_weight(mb * 1_000_000))
+            .to_vec()
+    }
+
     #[test]
     fn equal_items_in_square_form_two_rows_of_two() {
-        let rects = layout(&[1.0, 1.0, 1.0, 1.0], area_100x100(), 20.0);
+        let rects = layout(&[1.0, 1.0, 1.0, 1.0], area_100x100());
         for r in &rects {
             assert!((r.width - 50.0).abs() < EPS, "{r:?}");
             assert!((r.height - 50.0).abs() < EPS, "{r:?}");
@@ -138,11 +151,33 @@ mod tests {
     }
 
     #[test]
+    fn dominant_item_does_not_span_full_width() {
+        let area = Rect::new(0.0, 0.0, 320.0, 200.0);
+        let rects = layout(&dominant(), area);
+        assert!(rects[0].width < 0.7 * area.width, "{:?}", rects[0]);
+    }
+
+    #[test]
     fn worst_elongation_is_bounded() {
         let area = Rect::new(0.0, 0.0, 320.0, 200.0);
-        let rects = layout(&descending(15), area, 20.0);
+        let rects = layout(&dominant(), area);
         let worst = rects.iter().map(elongation).fold(0.0, f32::max);
-        assert!(worst <= 6.0, "worst elongation {worst}");
+        assert!(worst <= 5.0, "worst elongation {worst}");
+    }
+
+    #[test]
+    fn thin_last_row_merges_into_previous() {
+        let rects = layout(&[10.0, 0.5, 0.4], area_100x100());
+        for r in &rects {
+            assert!((r.height - 100.0).abs() < EPS, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn row_extremes_tracked_for_unsorted_weights() {
+        let area = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let rects = layout(&[10.0, 4.0, 30.0], area);
+        assert!((rects[2].width - 300.0).abs() < EPS, "{:?}", rects[2]);
     }
 
     #[test]
@@ -153,25 +188,95 @@ mod tests {
     }
 
     #[test]
-    fn rects_do_not_overlap_and_stay_in_bounds() {
+    fn empty_input_gives_empty_layout() {
+        assert!(layout(&[], area_100x100()).is_empty());
+    }
+
+    #[test]
+    fn single_item_fills_whole_area() {
+        let rects = layout(&[42.0], area_100x100());
+        assert_eq!(rects.len(), 1);
+        let r = rects[0];
+        assert!((r.x - 0.0).abs() < EPS, "{r:?}");
+        assert!((r.y - 0.0).abs() < EPS, "{r:?}");
+        assert!((r.width - 100.0).abs() < EPS, "{r:?}");
+        assert!((r.height - 100.0).abs() < EPS, "{r:?}");
+    }
+
+    #[test]
+    fn total_area_is_preserved() {
+        let weights = descending(37);
+        let rects = layout(&weights, area_100x100());
+        let total: f32 = rects.iter().map(|r| r.width * r.height).sum();
+        assert!(
+            (total - 100.0 * 100.0).abs() / (100.0 * 100.0) < 0.005,
+            "total area {total}"
+        );
+    }
+
+    #[test]
+    fn all_rects_inside_area() {
+        let weights = descending(37);
         let area = Rect::new(10.0, 20.0, 300.0, 200.0);
-        let rects = layout(&descending(25), area, 20.0);
+        for r in layout(&weights, area) {
+            assert!(r.x >= area.x - EPS && r.y >= area.y - EPS, "{r:?}");
+            assert!(r.x + r.width <= area.x + area.width + EPS, "{r:?}");
+            assert!(r.y + r.height <= area.y + area.height + EPS, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn rects_do_not_overlap() {
+        let weights = descending(25);
+        let rects = layout(&weights, area_100x100());
         for (i, a) in rects.iter().enumerate() {
-            assert!(a.x >= area.x - EPS && a.y >= area.y - EPS);
-            assert!(a.x + a.width <= area.x + area.width + EPS);
-            assert!(a.y + a.height <= area.y + area.height + EPS);
             for b in rects.iter().skip(i + 1) {
-                let x_overlap = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-                let y_overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
-                assert!(x_overlap < EPS || y_overlap < EPS, "overlap {a:?} vs {b:?}");
+                let x_overlap =
+                    (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let y_overlap =
+                    (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                assert!(
+                    x_overlap < EPS || y_overlap < EPS,
+                    "overlap {a:?} vs {b:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn empty_and_single_input_edge_cases() {
-        assert!(layout(&[], area_100x100(), 20.0).is_empty());
-        let r = layout(&[42.0], area_100x100(), 20.0);
-        assert_eq!(r, vec![Rect::new(0.0, 0.0, 100.0, 100.0)]);
+    fn rows_alternate_direction_zigzag() {
+        let rects = layout(&[1.0, 1.0, 1.0, 1.0], area_100x100());
+        assert!((rects[0].x - 0.0).abs() < EPS, "{:?}", rects[0]);
+        assert!((rects[1].x - 50.0).abs() < EPS, "{:?}", rects[1]);
+        assert!((rects[2].x - 50.0).abs() < EPS, "{:?}", rects[2]);
+        assert!((rects[3].x - 0.0).abs() < EPS, "{:?}", rects[3]);
+    }
+
+    #[test]
+    fn zigzag_third_row_runs_left_to_right_again() {
+        let area = Rect::new(0.0, 0.0, 100.0, 150.0);
+        let rects = layout(&[1.0; 6], area);
+        assert!((rects[0].x - 0.0).abs() < EPS, "{:?}", rects[0]);
+        assert!((rects[1].x - 50.0).abs() < EPS, "{:?}", rects[1]);
+        assert!((rects[2].x - 50.0).abs() < EPS, "{:?}", rects[2]);
+        assert!((rects[3].x - 0.0).abs() < EPS, "{:?}", rects[3]);
+    }
+
+    #[test]
+    fn largest_item_sits_in_bottom_row() {
+        let weights = descending(25);
+        let rects = layout(&weights, area_100x100());
+        let first_bottom = rects[0].y + rects[0].height;
+        assert!((first_bottom - 100.0).abs() < EPS, "{:?}", rects[0]);
+    }
+
+    #[test]
+    fn zero_sized_items_get_nonzero_area() {
+        let weights = vec![normalize_weight(1000), normalize_weight(0)];
+        let rects = layout(&weights, area_100x100());
+        for r in &rects {
+            assert!(r.width > 0.0 && r.height > 0.0, "{r:?}");
+            assert!(!r.width.is_nan() && !r.height.is_nan(), "{r:?}");
+        }
     }
 }

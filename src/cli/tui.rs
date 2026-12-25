@@ -19,12 +19,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph};
 
-use crate::bricks::{BrickCell, BricksWidget, brick_rects};
+use crate::cli::bricks::{BrickCell, BricksWidget, brick_rects};
+use crate::cli::report::{SortMode, bar_string, display_name, sorted_children};
 use crate::disk::{DiskUsage, usage};
 use crate::format::{human_size, shorten_path};
 use crate::fs_tree::{FsTree, NodeId};
-use crate::report::{SortMode, bar_string, display_name, sorted_children};
-use crate::scanner::{ScanEvent, ScanOptions, start_scan};
+use crate::scanner::{ScanEvent, ScanOptions, start_scan_channel};
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -257,7 +257,7 @@ pub fn run_tui(
 ) -> io::Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let rx = start_scan(root.clone(), cancel.clone(), opts);
+    let rx = start_scan_channel(root.clone(), cancel.clone(), opts);
 
     let initial_tree = Arc::new(FsTree::from_arena(&[crate::fs_tree::ScanNode {
         name: root.display().to_string().into(),
@@ -296,7 +296,7 @@ pub fn run_tui(
             cur.cancel.store(true, Ordering::Relaxed);
             drop(cur);
             let cancel = Arc::new(AtomicBool::new(false));
-            let rx = start_scan(new_root.clone(), cancel.clone(), opts);
+            let rx = start_scan_channel(new_root.clone(), cancel.clone(), opts);
             active = Some(ActiveScan { rx, cancel });
             app.scanning = true;
             app.started = Instant::now();
@@ -321,7 +321,7 @@ pub fn run_tui(
                     } => {
                         app.files_seen = files;
                         app.active_dirs = dirs;
-                        app.progress_path = current;
+                        app.progress_path = PathBuf::from(current);
                     }
                     ScanEvent::Snapshot(tree) => {
                         app.tree = tree;
@@ -395,6 +395,10 @@ fn handle_key(
                 app.go_up();
                 return false;
             }
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.go_up();
+                return false;
+            }
             _ => {}
         }
     }
@@ -411,6 +415,7 @@ fn handle_key(
         KeyCode::End | KeyCode::Char('G') => app.select_index(app.row_count().saturating_sub(1)),
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.enter_selected(),
         KeyCode::Left | KeyCode::Backspace | KeyCode::Char('u') => app.go_up(),
+        KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => app.go_up(),
         KeyCode::Char('s') => app.sort = app.sort.next(),
         KeyCode::Char('.') => app.show_hidden = !app.show_hidden,
         KeyCode::Char('r') => *needs_rescan = Some(app.current_node().path.to_path_buf()),
@@ -499,7 +504,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             } else {
                 Color::Cyan
             }))
-            .ratio(u.fraction())
+            .ratio(f64::from(u.fraction()))
             .label(label);
         f.render_widget(gauge, header_lines[1]);
     }

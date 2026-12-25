@@ -1,4 +1,4 @@
-//! End-to-end functional tests for the non-interactive CLI by spawning the real binary.
+//! End-to-end functional tests for the terminal CLI of the `filegram` binary.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -9,10 +9,22 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_filegram-cli"))
-        .args(args)
-        .output()
-        .expect("failed to run filegram-cli binary")
+    run_with_gui_env(args, false)
+}
+
+fn run_with_gui_env<S: AsRef<OsStr>>(args: &[S], gui_env: bool) -> Output {
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_filegram-cli"));
+    cmd.args(args)
+        .env("XDG_CONFIG_HOME", config_dir.path())
+        .env("APPDATA", config_dir.path());
+    if gui_env {
+        cmd.env("DISPLAY", ":99")
+            .env("WAYLAND_DISPLAY", "wayland-test");
+    } else {
+        cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    }
+    cmd.output().expect("failed to run filegram binary")
 }
 
 /// Fixture layout (sizes chosen so ordering by size is deterministic):
@@ -35,7 +47,7 @@ fn fixture_dir() -> TempDir {
 }
 
 fn json_of(dir: &Path, extra: &[&str]) -> Value {
-    let mut args: Vec<&OsStr> = vec![dir.as_os_str(), OsStr::new("--json")];
+    let mut args: Vec<&OsStr> = vec![OsStr::new("--cli"), dir.as_os_str(), OsStr::new("--json")];
     args.extend(extra.iter().map(OsStr::new));
     let out = run(&args);
     assert!(
@@ -60,12 +72,16 @@ fn table_report_works_and_pipe_auto_disables_tui() {
     let dir = fixture_dir();
     for extra in [
         &["--no-tui", "--no-color", "-n", "20"][..],
-        &["--no-color"][..], // no --no-tui: piped stdout must still produce a report
+        &["--no-color"][..],
     ] {
-        let mut args: Vec<&OsStr> = vec![dir.path().as_os_str()];
+        let mut args: Vec<&OsStr> = vec![OsStr::new("--cli"), dir.path().as_os_str()];
         args.extend(extra.iter().map(OsStr::new));
-        let out = run(&args);
-        assert!(out.status.success());
+        let out = run_with_gui_env(&args, true);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("Filegram"));
         assert!(text.contains("Path:"));
@@ -78,6 +94,48 @@ fn table_report_works_and_pipe_auto_disables_tui() {
             "alpha must appear before beta in size sort"
         );
     }
+}
+
+#[test]
+fn auto_cli_when_no_gui_shell_and_path_given() {
+    let dir = fixture_dir();
+    let out = run(&[dir.path().as_os_str(), OsStr::new("--no-color")]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("alpha/"), "expected report, got: {text}");
+}
+
+#[test]
+fn report_flags_imply_cli_even_with_gui_display() {
+    let dir = fixture_dir();
+    let out = run_with_gui_env(
+        &[
+            dir.path().as_os_str(),
+            OsStr::new("--json"),
+            OsStr::new("-n"),
+            OsStr::new("1"),
+        ],
+        true,
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON without --cli");
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn help_documents_cli_flag_and_version_flag_works() {
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("--cli"), "help must mention --cli: {text}");
+
+    let version = run(&["--version"]);
+    assert!(version.status.success());
+    let text = String::from_utf8(version.stdout).unwrap();
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "unexpected version: {text}"
+    );
 }
 
 #[test]
@@ -137,7 +195,6 @@ fn json_report_respects_top_depth_sort_and_hidden_flags() {
         );
         assert!(e["size_bytes"].is_u64() && e["path"].is_string());
     }
-    // 4 visible files + 1 hidden file = 5 files total
     assert_eq!(v["summary"]["files"], 5);
 
     let deep = json_of(dir.path(), &["-n", "20", "-d", "2"]);
@@ -175,10 +232,7 @@ fn json_report_respects_top_depth_sort_and_hidden_flags() {
 fn exclude_hidden_skips_dot_directories_during_scan() {
     let dir = fixture_dir();
     let v = json_of(dir.path(), &["--exclude-hidden", "-n", "20"]);
-    assert_eq!(
-        v["summary"]["files"], 4,
-        "secret.bin inside .hdir must not be counted"
-    );
+    assert_eq!(v["summary"]["files"], 4);
     assert!(!entry_names(&v).contains(&".hdir".to_string()));
 }
 
@@ -186,24 +240,24 @@ fn exclude_hidden_skips_dot_directories_during_scan() {
 fn invalid_paths_exit_with_clear_errors() {
     let dir = fixture_dir();
     let missing = dir.path().join("does-not-exist");
-    let out = run(&[missing.as_os_str()]);
+    let out = run(&[OsStr::new("--cli"), missing.as_os_str()]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
 
     let file = dir.path().join("top.txt");
-    let out_file = run(&[file.as_os_str()]);
+    let out_file = run(&[OsStr::new("--cli"), file.as_os_str()]);
     assert_eq!(out_file.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out_file.stderr).contains("not a directory"));
 }
 
 #[test]
 fn disks_command_outputs_table_and_valid_json() {
-    let table = run(&[OsStr::new("disks")]);
+    let table = run_with_gui_env(&[OsStr::new("disks")], true);
     assert!(table.status.success());
     let text = String::from_utf8(table.stdout).unwrap();
     assert!(text.contains("TOTAL") && text.contains("MOUNT"));
 
-    let json_out = run(&[OsStr::new("disks"), OsStr::new("--json")]);
+    let json_out = run_with_gui_env(&[OsStr::new("disks"), OsStr::new("--json")], true);
     assert!(json_out.status.success());
     let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     let arr = v.as_array().expect("disks --json must return array");

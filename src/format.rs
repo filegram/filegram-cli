@@ -35,7 +35,8 @@ pub fn shorten_path(path: &str, max_chars: usize) -> String {
     };
     let mut segments: Vec<&str> = path.split(separator).collect();
     let len = |segments: &[&str]| {
-        segments.iter().map(|s| s.chars().count()).sum::<usize>() + segments.len().saturating_sub(1)
+        segments.iter().map(|s| s.chars().count()).sum::<usize>()
+            + segments.len().saturating_sub(1)
     };
     while len(&segments) > max_chars && segments.len() > 2 {
         let last = segments.len() - 1;

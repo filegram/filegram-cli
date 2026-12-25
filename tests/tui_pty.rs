@@ -28,6 +28,18 @@ impl TuiSession {
     }
 
     fn spawn_with_args(dir: &Path, extra: &[&str]) -> Self {
+        Self::spawn_inner(dir, extra, true, true)
+    }
+
+    fn spawn_auto_no_gui(dir: &Path) -> Self {
+        Self::spawn_inner(dir, &[], false, false)
+    }
+
+    fn spawn_default_with_gui_env(dir: &Path) -> Self {
+        Self::spawn_inner(dir, &[], false, true)
+    }
+
+    fn spawn_inner(dir: &Path, extra: &[&str], force_cli: bool, gui_env: bool) -> Self {
         let rows: u16 = 32;
         let cols: u16 = 100;
         let pty_system = native_pty_system();
@@ -41,6 +53,16 @@ impl TuiSession {
             .expect("openpty failed");
 
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_filegram-cli"));
+        if force_cli {
+            cmd.arg("--cli");
+        }
+        if gui_env {
+            cmd.env("DISPLAY", ":99");
+            cmd.env("WAYLAND_DISPLAY", "wayland-test");
+        } else {
+            cmd.env_remove("DISPLAY");
+            cmd.env_remove("WAYLAND_DISPLAY");
+        }
         cmd.arg(dir.as_os_str());
         for a in extra {
             cmd.arg(a);
@@ -319,6 +341,29 @@ fn tab_switches_list_to_bricks_view_and_navigates() {
         s.contains("Contents (list)") && s.contains("▶ alpha/")
     });
 
+    tui.send(b"q");
+    tui.wait_until_exits();
+}
+
+#[test]
+fn auto_opens_tui_when_no_gui_shell_and_no_cli_flag() {
+    let dir = fixture_dir();
+    let mut tui = TuiSession::spawn_auto_no_gui(dir.path());
+    tui.wait_for("auto TUI in headless environment", |s| {
+        s.contains("Contents (list)") && s.contains("▶ alpha/")
+    });
+    tui.send(b"q");
+    tui.wait_until_exits();
+}
+
+
+#[test]
+fn standalone_opens_tui_with_gui_display_even_without_cli_flag() {
+    let dir = fixture_dir();
+    let mut tui = TuiSession::spawn_default_with_gui_env(dir.path());
+    tui.wait_for("standalone TUI even with DISPLAY set and no --cli", |s| {
+        s.contains("Contents (list)") && s.contains("▶ alpha/")
+    });
     tui.send(b"q");
     tui.wait_until_exits();
 }

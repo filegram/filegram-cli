@@ -1,0 +1,79 @@
+name: Sync from filegram-desktop
+
+# Keeps filegram-cli's terminal/MCP modules in lockstep with filegram-desktop.
+# Synced code is tested here before a PR is opened, because pull_request events
+# from GITHUB_TOKEN do not trigger PR workflows by themselves.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream branch or ref in filegram/filegram-desktop"
+        required: false
+        default: "master"
+        type: string
+  schedule:
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-desktop
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run sync script against upstream
+        env:
+          UPSTREAM_REF: ${{ inputs.ref || 'master' }}
+        run: python3 scripts/sync-from-desktop.py --ref "$UPSTREAM_REF"
+
+      - name: Check for changes
+        id: changes
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --short
+          fi
+
+      - name: Test synced code before proposing PR
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Push branch and open/update sync PR
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA=$(python3 -c "print(open('.desktop-rev').read().strip()[:12])")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B sync/filegram-desktop
+          git add src .desktop-rev
+          git commit -m "Sync terminal modules from filegram-desktop@${SHORT_SHA}"
+          git push --force origin sync/filegram-desktop
+          body="Automated sync from \`filegram/filegram-desktop\` at commit \`${SHORT_SHA}\`.\n\nAll tests and clippy passed inside the sync workflow before this PR was created.\n\nSynced via \`scripts/sync-from-desktop.py\`."
+          existing=$(gh pr list --state open --head sync/filegram-desktop --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "Sync terminal modules from filegram-desktop@${SHORT_SHA}" --body "$body"
+          else
+            gh pr create --base master --head sync/filegram-desktop \
+              --title "Sync terminal modules from filegram-desktop@${SHORT_SHA}" \
+              --body "$body"
+          fi

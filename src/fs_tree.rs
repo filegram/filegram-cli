@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DIR_ENTRY_SIZE: u64 = 4096;
 
@@ -31,7 +32,7 @@ pub struct FsNode {
     /// For folders, the subtree aggregate (including their own 4096).
     pub size: u64,
     pub is_dir: bool,
-    /// File count in this node's subtree.
+    /// File count in this node's subtree, kept in sync by [`remove_child`].
     pub files: u64,
     /// Sorted by `size` descending.
     pub children: Vec<NodeId>,
@@ -41,7 +42,12 @@ pub struct FsNode {
 pub struct FsTree {
     pub nodes: Vec<FsNode>,
     pub root: NodeId,
+    /// Snapshot identity; tree-derived caches compare generations to drop stale entries.
+    pub generation: u64,
 }
+
+/// Starts at 1 so a zero-initialized cache never matches a real tree.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl FsTree {
     /// Builds a snapshot from a possibly partial arena, which must not be empty.
@@ -58,7 +64,10 @@ impl FsTree {
             sizes[arena[i].parent] += sizes[i];
         }
 
-        let mut files: Vec<u64> = arena.iter().map(|n| if n.is_dir { 0 } else { 1 }).collect();
+        let mut files: Vec<u64> = arena
+            .iter()
+            .map(|n| if n.is_dir { 0 } else { 1 })
+            .collect();
         for i in (1..arena.len()).rev() {
             files[arena[i].parent] += files[i];
         }
@@ -88,11 +97,42 @@ impl FsTree {
         FsTree {
             nodes,
             root: NodeId(0),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     pub fn node(&self, id: NodeId) -> &FsNode {
         &self.nodes[id.0]
+    }
+
+    /// Removes a direct child of `parent` and subtracts its size from `parent`
+    /// and every node in `ancestors` (the chain from root down to `parent`,
+    /// excluding `parent`). Returns `false` and changes nothing if `child` is
+    /// not a direct child.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId, ancestors: &[NodeId]) -> bool {
+        debug_assert!(
+            !ancestors.contains(&parent),
+            "ancestors must not include parent: its size would be subtracted twice"
+        );
+        let Some(position) = self.nodes[parent.0]
+            .children
+            .iter()
+            .position(|&id| id == child)
+        else {
+            return false;
+        };
+        let removed = self.nodes[child.0].size;
+        let removed_files = self.nodes[child.0].files;
+        self.nodes[parent.0].children.remove(position);
+        // Saturating: a broken ancestor list clamps at zero instead of wrapping.
+        self.nodes[parent.0].size = self.nodes[parent.0].size.saturating_sub(removed);
+        self.nodes[parent.0].files = self.nodes[parent.0].files.saturating_sub(removed_files);
+        for &ancestor in ancestors {
+            self.nodes[ancestor.0].size = self.nodes[ancestor.0].size.saturating_sub(removed);
+            self.nodes[ancestor.0].files =
+                self.nodes[ancestor.0].files.saturating_sub(removed_files);
+        }
+        true
     }
 }
 
@@ -183,6 +223,19 @@ mod tests {
     }
 
     #[test]
+    fn remove_child_updates_file_count() {
+        let mut tree = FsTree::from_arena(&[
+            dir(0, "root"),
+            dir(0, "sub"),
+            file(1, "a", 500),
+            file(0, "top", 50),
+        ]);
+        assert_eq!(tree.node(tree.root).files, 2);
+        assert!(tree.remove_child(tree.root, NodeId(1), &[]));
+        assert_eq!(tree.node(tree.root).files, 1);
+    }
+
+    #[test]
     fn empty_directory_has_entry_size() {
         let tree = FsTree::from_arena(&[dir(0, "root")]);
         assert_eq!(tree.node(tree.root).size, DIR_ENTRY_SIZE);
@@ -210,6 +263,44 @@ mod tests {
             .map(|&id| tree.node(id).name.as_ref())
             .collect();
         assert_eq!(names, vec!["sub2", "sub1", "top"]);
+    }
+
+    #[test]
+    fn remove_child_updates_parent_and_ancestors() {
+        let mut tree = FsTree::from_arena(&[
+            dir(0, "root"),
+            dir(0, "sub"),
+            file(1, "a", 500),
+            file(0, "top", 50),
+        ]);
+        let sub = NodeId(1);
+        assert!(tree.remove_child(sub, NodeId(2), &[tree.root]));
+        assert!(tree.node(sub).children.is_empty());
+        assert_eq!(tree.node(sub).size, DIR_ENTRY_SIZE);
+        assert_eq!(tree.node(tree.root).size, DIR_ENTRY_SIZE * 2 + 50);
+        assert_eq!(tree.node(tree.root).children.len(), 2);
+    }
+
+    #[test]
+    fn remove_child_saturates_on_broken_ancestors() {
+        let mut tree = FsTree::from_arena(&[
+            dir(0, "root"),
+            dir(0, "sub"),
+            file(1, "big", 500),
+            file(0, "small", 10),
+        ]);
+        let small = NodeId(3);
+        assert!(tree.remove_child(NodeId(1), NodeId(2), &[small]));
+        assert_eq!(tree.node(small).size, 0);
+    }
+
+    #[test]
+    fn remove_child_rejects_non_direct_child() {
+        let mut tree = FsTree::from_arena(&[dir(0, "root"), dir(0, "sub"), file(1, "a", 500)]);
+        let before = tree.node(tree.root).size;
+        assert!(!tree.remove_child(tree.root, NodeId(2), &[]));
+        assert_eq!(tree.node(tree.root).size, before);
+        assert_eq!(tree.node(NodeId(1)).children.len(), 1);
     }
 
     #[test]
