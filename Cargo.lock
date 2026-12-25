@@ -774,6 +774,7 @@ dependencies = [
  "dirs",
  "fs4",
  "futures",
+ "libc",
  "open",
  "opener",
  "portable-pty",
