@@ -73,7 +73,7 @@ jobs:
           if [ -n "$existing" ]; then
             gh pr edit "$existing" --title "Sync terminal modules from filegram-desktop@${SHORT_SHA}" --body "$body"
           else
-            gh pr create --base master --head sync/filegram-desktop \
+            gh pr create --base "${{ github.event.repository.default_branch }}" --head sync/filegram-desktop \
               --title "Sync terminal modules from filegram-desktop@${SHORT_SHA}" \
               --body "$body"
           fi
