@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.filegram/filegram-cli",
+  "description": "Disk space analyzer CLI with MCP tools: fast scans, treemap bricks, largest files and volume usage.",
+  "title": "Filegram CLI",
+  "repository": {
+    "url": "https://github.com/filegram/filegram-cli",
+    "source": "github"
+  },
+  "version": "0.2.14",
+  "websiteUrl": "https://github.com/filegram/filegram-cli",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/filegram/filegram-cli/main/assets/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/filegram/filegram-cli/releases/download/v0.2.14/filegram-cli-0.2.14.mcpb",
+      "fileSha256": "c611b14f1e48b156867a18ca97fa5480b7a66561423c9deec9bff3cbdc5393d6",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
