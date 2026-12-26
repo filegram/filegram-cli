@@ -84,6 +84,13 @@ Press `Tab` to switch between **List** and **Bricks** views (selection is preser
 
 ## MCP server (`filegram-cli --mcp`)
 
+[![Filegram CLI MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/filegram/filegram-cli/badges/score.svg)](https://glama.ai/mcp/servers/filegram/filegram-cli)
+
+Prebuilt binaries are published on [GitHub Releases](https://github.com/filegram/filegram-cli/releases).
+The MCP server is listed on the **Official MCP Registry** as **`io.github.filegram/filegram-cli`** (distributed
+as a cross-platform `filegram-cli-<version>.mcpb` bundle attached to each GitHub Release) and on
+[Glama](https://glama.ai/mcp/servers/filegram/filegram-cli).
+
 `filegram-cli` embeds the exact same MCP stdio server as `filegram --mcp` in `filegram-desktop`:
 
 ```json
