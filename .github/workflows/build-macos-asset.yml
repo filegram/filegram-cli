@@ -1,0 +1,35 @@
+name: Build macOS asset for existing release
+
+# Builds the standalone macOS binary on the Intel macos-13 pool and attaches it to
+# an existing release without touching already-published MCPB bundles.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing release version without v (e.g. 0.2.14)"
+        required: true
+        default: "0.2.14"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS binary
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/filegram-cli filegram-cli-macos-x86_64
+      - name: Upload macOS binary to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: gh release upload "v$VERSION" filegram-cli-macos-x86_64 --repo "$GITHUB_REPOSITORY" --clobber

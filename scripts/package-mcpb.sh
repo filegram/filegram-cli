@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Builds a cross-platform MCPB bundle for standalone `filegram-cli --mcp` from a
-# published GitHub Release and writes the matching MCP Registry `server.json`.
+# Builds a cross-platform MCPB bundle for standalone `filegram-cli --mcp` from
+# available release assets and writes the matching MCP Registry `server.json`.
+# Linux and Windows binaries are required; macOS binary is included automatically
+# when its release asset has already been uploaded, and compatibility.platforms
+# reflects exactly what is bundled.
 # Usage: scripts/package-mcpb.sh <version> [out_dir] [server_json_path]
 set -euo pipefail
 
@@ -21,12 +24,26 @@ mkdir -p "$stage/server" "$out_dir"
 echo "Downloading filegram-cli v$version binaries from GitHub Releases..."
 curl -fsSL "$base_url/filegram-cli-linux-x86_64" -o "$stage/server/filegram-cli-linux-x86_64"
 curl -fsSL "$base_url/filegram-cli-windows-x86_64.exe" -o "$stage/server/filegram-cli-windows-x86_64.exe"
-curl -fsSL "$base_url/filegram-cli-macos-universal" -o "$stage/server/filegram-cli-macos-universal"
+if ! curl -fsSL "$base_url/filegram-cli-macos-x86_64" -o "$stage/server/filegram-cli-macos"; then
+    rm -f "$stage/server/filegram-cli-macos"
+    echo "macOS binary not in release yet — bundling available platforms (linux, win32)."
+fi
 chmod 755 "$stage"/server/*
 cp "$repo_root/assets/icon.png" "$stage/icon.png"
 
-PKG_VERSION="$version" python3 - "$stage/manifest.json" <<'PY'
+PKG_VERSION="$version" python3 - "$stage/manifest.json" "$stage" <<'PY'
 import json, os, sys
+
+manifest_path, stage = sys.argv[1], sys.argv[2]
+has_mac = os.path.exists(os.path.join(stage, "server/filegram-cli-macos"))
+overrides = {
+    "linux": {"command": "server/filegram-cli-linux-x86_64", "args": ["--mcp"]},
+    "win32": {"command": "server/filegram-cli-windows-x86_64.exe", "args": ["--mcp"]},
+}
+platforms = ["linux", "win32"]
+if has_mac:
+    overrides["darwin"] = {"command": "server/filegram-cli-macos", "args": ["--mcp"]}
+    platforms.append("darwin")
 
 manifest = {
     "manifest_version": "0.3",
@@ -38,7 +55,7 @@ manifest = {
         "Standalone terminal-only build of Filegram (no GUI toolkit dependencies) with a built-in MCP server "
         "(`filegram-cli --mcp`) exposing **8 tools** (`scan`, `rescan`, `bricks`, `largest_files`, `disks`, `open`, "
         "`trash`, `settings`). Runs locally, parallel directory scanner, cached-tree browsing without rescanning, "
-        "no telemetry or update checks in MCP mode."
+        "no telemetry or update checks in MCP mode. Bundled platforms: " + ", ".join(platforms) + "."
     ),
     "author": {"name": "Filegram", "url": "https://github.com/filegram"},
     "icon": "icon.png",
@@ -66,16 +83,12 @@ manifest = {
             "command": "server/filegram-cli-linux-x86_64",
             "args": ["--mcp"],
             "env": {},
-            "platform_overrides": {
-                "linux": {"command": "server/filegram-cli-linux-x86_64", "args": ["--mcp"]},
-                "darwin": {"command": "server/filegram-cli-macos-universal", "args": ["--mcp"]},
-                "win32": {"command": "server/filegram-cli-windows-x86_64.exe", "args": ["--mcp"]},
-            },
+            "platform_overrides": overrides,
         },
     },
-    "compatibility": {"platforms": ["linux", "darwin", "win32"]},
+    "compatibility": {"platforms": platforms},
 }
-with open(sys.argv[1], "w", encoding="utf-8") as f:
+with open(manifest_path, "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2, ensure_ascii=False)
     f.write("\n")
 PY
@@ -85,23 +98,22 @@ npx --yes @anthropic-ai/mcpb validate "$stage/manifest.json"
 rm -f "$bundle"
 npx --yes @anthropic-ai/mcpb pack "$stage" "$bundle"
 
-python3 - "$bundle" "$work/verify" "$version" <<'PY'
+python3 - "$bundle" "$work/verify" "$version" "$stage" <<'PY'
 import json, os, subprocess, sys, zipfile
 
-bundle, out, version = sys.argv[1], sys.argv[2], sys.argv[3]
+bundle, out, version, stage = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+has_mac = os.path.exists(os.path.join(stage, "server/filegram-cli-macos"))
+expected = ["linux", "win32"] + (["darwin"] if has_mac else [])
 with zipfile.ZipFile(bundle) as z:
     m = json.loads(z.read("manifest.json"))
     assert m["version"] == version
-    for rel in [
-        "server/filegram-cli-linux-x86_64",
-        "server/filegram-cli-macos-universal",
-        "server/filegram-cli-windows-x86_64.exe",
-    ]:
-        data = z.read(rel)
-        assert len(data) > 1_000_000, f"suspiciously small binary {rel}"
-        if rel.endswith("linux-x86_64"):
-            with open(out, "wb") as f:
-                f.write(data)
+    assert m["compatibility"]["platforms"] == expected, m["compatibility"]
+    for rel in ["server/filegram-cli-linux-x86_64", "server/filegram-cli-windows-x86_64.exe"] + (
+        ["server/filegram-cli-macos"] if has_mac else []
+    ):
+        assert len(z.read(rel)) > 1_000_000
+    with open(out, "wb") as f:
+        f.write(z.read("server/filegram-cli-linux-x86_64"))
 
 os.chmod(out, 0o755)
 ver = subprocess.check_output([out, "--version"], text=True).strip()
@@ -113,7 +125,7 @@ res = subprocess.run([out, "--mcp"], input=msgs, text=True, capture_output=True,
 lines = [json.loads(l) for l in res.stdout.strip().splitlines()]
 tools = [t["name"] for t in lines[1]["result"]["tools"]]
 assert len(tools) == 8, tools
-print("Bundle smoke test OK:", ver, "MCP tools:", len(tools))
+print("Bundle smoke test OK:", ver, "platforms:", expected, "MCP tools:", len(tools))
 PY
 
 sha=$(python3 -c "import hashlib; print(hashlib.sha256(open('$bundle', 'rb').read()).hexdigest())")

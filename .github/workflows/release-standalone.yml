@@ -2,8 +2,9 @@ name: Release standalone CLI
 
 # Builds native binaries for the standalone terminal-only package and creates a
 # GitHub Release, then publishes the MCPB bundle to the Official MCP Registry.
-# Linux and Windows publish without waiting on macOS runner queues; macOS universal
-# binary is attached as soon as its runner is available.
+# Registry publishing depends only on the Linux/Windows release so it never gets
+# blocked by macOS runner queues. macOS binary is attached to the release when
+# its runner finishes (on macos-13 Intel pool).
 
 on:
   workflow_dispatch:
@@ -53,25 +54,22 @@ jobs:
           path: ${{ matrix.asset }}
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-13
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build universal macOS binary
+      - name: Build macOS x86_64 binary
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-          lipo -create \
-            target/aarch64-apple-darwin/release/filegram-cli \
-            target/x86_64-apple-darwin/release/filegram-cli \
-            -output filegram-cli-macos-universal
+          cp target/x86_64-apple-darwin/release/filegram-cli filegram-cli-macos-x86_64
       - uses: actions/upload-artifact@v4
         with:
-          name: filegram-cli-macos-universal
-          path: filegram-cli-macos-universal
+          name: filegram-cli-macos-x86_64
+          path: filegram-cli-macos-x86_64
 
   release:
     runs-on: ubuntu-latest
@@ -104,16 +102,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: filegram-cli-macos-universal
-      - name: Upload macOS universal binary
+          name: filegram-cli-macos-x86_64
+      - name: Upload macOS binary
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
-        run: gh release upload "v$VERSION" filegram-cli-macos-universal --repo "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload "v$VERSION" filegram-cli-macos-x86_64 --repo "$GITHUB_REPOSITORY" --clobber
 
   mcp-registry:
     name: Publish to Official MCP Registry
-    needs: [release, upload-macos]
+    needs: [release]
     uses: ./.github/workflows/publish-mcp-registry.yml
     permissions:
       id-token: write
