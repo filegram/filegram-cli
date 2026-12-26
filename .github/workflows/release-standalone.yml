@@ -1,0 +1,122 @@
+name: Release standalone CLI
+
+# Builds native binaries for the standalone terminal-only package and creates a
+# GitHub Release, then publishes the MCPB bundle to the Official MCP Registry.
+# Linux and Windows publish without waiting on macOS runner queues; macOS universal
+# binary is attached as soon as its runner is available.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without v (e.g. 0.2.14)"
+        required: true
+        default: "0.2.14"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: filegram-cli-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: filegram-cli-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+      - name: Copy binary to asset name
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" == "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/filegram-cli.exe" "${{ matrix.asset }}"
+          else
+            cp "target/${{ matrix.target }}/release/filegram-cli" "${{ matrix.asset }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal macOS binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/filegram-cli \
+            target/x86_64-apple-darwin/release/filegram-cli \
+            -output filegram-cli-macos-universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filegram-cli-macos-universal
+          path: filegram-cli-macos-universal
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [build-native]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release with Linux and Windows binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" dist/filegram-cli-linux-x86_64 dist/filegram-cli-windows-x86_64.exe \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+              --target "${{ github.sha }}" \
+              --title "filegram-cli $VERSION" \
+              --notes "Standalone terminal-only Filegram build (TUI, CLI reports and MCP server). Built from commit ${GITHUB_SHA}." \
+              dist/filegram-cli-linux-x86_64 dist/filegram-cli-windows-x86_64.exe
+          fi
+
+  upload-macos:
+    runs-on: ubuntu-latest
+    needs: [release, build-macos]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: filegram-cli-macos-universal
+      - name: Upload macOS universal binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: gh release upload "v$VERSION" filegram-cli-macos-universal --repo "$GITHUB_REPOSITORY" --clobber
+
+  mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [release, upload-macos]
+    uses: ./.github/workflows/publish-mcp-registry.yml
+    permissions:
+      id-token: write
+      contents: write
+    with:
+      version: ${{ inputs.version }}
